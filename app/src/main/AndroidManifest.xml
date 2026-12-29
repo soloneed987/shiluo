@@ -1,4 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
   <application android:label="失落战境助手" android:theme="@android:style/Theme.DeviceDefault">
     <activity android:name=".MainActivity" android:exported="true">
       <intent-filter>
@@ -6,6 +7,7 @@
         <category android:name="android.intent.category.LAUNCHER"/>
       </intent-filter>
     </activity>
+    <service android:name=".CaptureService" android:exported="false" android:foregroundServiceType="mediaProjection"/>
     <service android:name=".RecorderService" android:exported="true"
         android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
       <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>

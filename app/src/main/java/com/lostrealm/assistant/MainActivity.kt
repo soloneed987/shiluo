@@ -23,9 +23,9 @@ class MainActivity : Activity() {
         super.onCreate(s)
         exporting = s?.getString("exporting")?.let { File(it) }
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 80, 32, 32) }
-        root.addView(TextView(this).apply { text = "v0.2 验证版。请勿录制登录、密码、验证码页面。" })
+        root.addView(TextView(this).apply { text = "v0.3 验证版。请勿录制登录、密码、验证码页面。" })
         root.addView(button("开启无障碍服务") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
-        if (android.os.Build.VERSION.SDK_INT < 29) root.addView(button("授权截图（安卓7~9）") {
+        if (android.os.Build.VERSION.SDK_INT < 30) root.addView(button("授权截图（安卓7~10）") {
             if (RecorderService.instance == null) toast("请先开启无障碍服务")
             else startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 2)
         })
@@ -95,7 +95,9 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(req: Int, res: Int, data: Intent?) {
         if (req == 2) {
-            if (res == RESULT_OK && data != null) {
+            if (res == RESULT_OK && data != null && android.os.Build.VERSION.SDK_INT == 29) {
+                startForegroundService(Intent(this, CaptureService::class.java).putExtra("code", res).putExtra("data", data))
+            } else if (res == RESULT_OK && data != null) {
                 RecorderService.instance?.projection =
                     getSystemService(MediaProjectionManager::class.java).getMediaProjection(res, data)
                 toast("截图已授权")
