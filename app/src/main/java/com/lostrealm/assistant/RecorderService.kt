@@ -154,12 +154,12 @@ class RecorderService : AccessibilityService() {
             .put("durationMs", ms).put("waitMs", (down - lastEnd).coerceAtLeast(0))
             .put("width", s.x).put("height", s.y)
         shot(id) { before ->
-            save(before, File(d, "${i}_before.png"))
+            save(before, File(d, "${i}_before.jpg"))
             gesture(x0, y0, x1, y1, ms) { ok ->
                 if (id != run) return@gesture
                 h.postDelayed({
                     shot(id) { after ->
-                        save(after, File(d, "${i}_after.png"))
+                        save(after, File(d, "${i}_after.jpg"))
                         actions.put(a.put("sent", ok))
                         File(d, "actions.json").writeText(actions.toString(2))
                         lastEnd = SystemClock.uptimeMillis()
@@ -200,7 +200,7 @@ class RecorderService : AccessibilityService() {
 
     private fun fail(msg: String) { stopAll(); status.text = msg; Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
 
-    private fun save(b: Bitmap, f: File) { io.execute { f.outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) } } }
+    private fun save(b: Bitmap, f: File) { io.execute { f.outputStream().use { writeJpg(b, it) } } }
 
     /** 画面缩小后比较平均色差 0~255 */
     private fun diff(a: Bitmap, b: Bitmap): Int {
@@ -225,7 +225,7 @@ class RecorderService : AccessibilityService() {
             h.postDelayed({
                 shot(id) { now ->
                     val s = size()
-                    val old = BitmapFactory.decodeFile(File(d, "${i}_before.png").path)
+                    val old = BitmapFactory.decodeFile((File(d, "${i}_before.jpg").takeIf { it.exists() } ?: File(d, "${i}_before.png")).path)
                     if (old == null || s.x != a.getInt("width") || s.y != a.getInt("height") || diff(old, now) > 30) {
                         fail("第 ${i + 1} 步画面不匹配，已停止")
                     } else gesture(
@@ -238,4 +238,11 @@ class RecorderService : AccessibilityService() {
         status.text = "5 秒内切到游戏"
         h.postDelayed({ step(0) }, 5000)
     }
+}
+
+/** 长边缩到 1280，JPG 质量 70 */
+fun writeJpg(b: Bitmap, out: java.io.OutputStream) {
+    val k = minOf(1f, 1280f / maxOf(b.width, b.height))
+    val small = Bitmap.createScaledBitmap(b, (b.width * k).toInt(), (b.height * k).toInt(), true)
+    small.compress(Bitmap.CompressFormat.JPEG, 70, out)
 }
