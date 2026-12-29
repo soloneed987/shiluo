@@ -4,7 +4,7 @@ android {
     compileSdk = 35
     defaultConfig {
         applicationId = "com.lostrealm.assistant"
-        minSdk = 24; targetSdk = 34; versionCode = 4; versionName = "0.4"
+        minSdk = 24; targetSdk = 34; versionCode = 5; versionName = "0.5"
     }
     signingConfigs { getByName("debug") { storeFile = file("debug.keystore") } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }

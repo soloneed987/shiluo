@@ -67,9 +67,16 @@ class RecorderService : AccessibilityService() {
     }
 
     override fun onServiceConnected() { instance = this; showPanel() }
-    override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+        val pkg = e?.packageName?.toString() ?: return
+        if (pkg == packageName || pkg == "com.android.systemui") return
+        if (pkg == home) {
+            if (layer != null) { removeLayer(); status.text = "已暂停" }
+            panel?.visibility = View.GONE
+        } else panel?.visibility = View.VISIBLE
+    }
     override fun onInterrupt() {}
-    override fun onDestroy() { stopAll(); closeCapture(); projection?.stop(); panel?.let { wm.removeView(it) }; instance = null; super.onDestroy() }
+    override fun onDestroy() { stopAll(); closeCapture(); projection?.stop(); closePanel(); instance = null; super.onDestroy() }
 
     private fun size() = Point().also {
         @Suppress("DEPRECATION")
@@ -87,18 +94,49 @@ class RecorderService : AccessibilityService() {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
     }
 
-    private fun showPanel() {
-        panel?.let { wm.removeView(it) }
-        val box = LinearLayout(this)
-        status = TextView(this).apply { text = "待机"; setTextColor(Color.WHITE); setBackgroundColor(0xCC000000.toInt()); setPadding(16, 16, 16, 16) }
-        box.addView(status)
-        fun btn(t: String, f: () -> Unit) = box.addView(Button(this).apply { text = t; setOnClickListener { f() } })
-        btn("录制") { startRecord() }
-        btn("暂停/继续") { togglePause() }
-        btn("急停") { stopAll() }
-        wm.addView(box, params(-2, -2).apply { y = 40 })
-        panel = box
+    private var px = 0
+    private var py = 40
+    private var expanded = true
+    private var menu: LinearLayout? = null
+    private val home by lazy {
+        val i = android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_HOME)
+        packageManager.resolveActivity(i, 0)?.activityInfo?.packageName
     }
+
+    fun showPanel() {
+        closePanel()
+        val box = LinearLayout(this)
+        val p = params(-2, -2).apply { x = px; y = py }
+        status = TextView(this).apply { text = "助手"; setTextColor(Color.WHITE); setBackgroundColor(0xAA000000.toInt()); setPadding(20, 20, 20, 20) }
+        var dx = 0f; var dy = 0f; var moved = false
+        status.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { dx = e.rawX - px; dy = e.rawY - py; moved = false }
+                MotionEvent.ACTION_MOVE -> {
+                    val nx = (e.rawX - dx).toInt(); val ny = (e.rawY - dy).toInt()
+                    if (moved || hypot((nx - px).toFloat(), (ny - py).toFloat()) > 20) {
+                        moved = true; px = nx; py = ny; p.x = nx; p.y = ny; wm.updateViewLayout(box, p)
+                    }
+                }
+                MotionEvent.ACTION_UP -> if (!moved) {
+                    if (e.eventTime - e.downTime > 600) stopAll()   // 长按标签 = 急停
+                    else { expanded = !expanded; menu?.visibility = if (expanded) View.VISIBLE else View.GONE }
+                }
+            }
+            true
+        }
+        box.addView(status)
+        val m = LinearLayout(this).apply { visibility = if (expanded) View.VISIBLE else View.GONE }
+        fun btn(t: String, f: () -> Unit) { m.addView(Button(this).apply { text = t; setOnClickListener { f() } }) }
+        btn("录制") { expanded = false; m.visibility = View.GONE; startRecord() }
+        btn("暂停/继续") { togglePause() }
+        btn("停止") { stopAll() }
+        btn("关闭") { stopAll(); closePanel() }
+        box.addView(m); menu = m
+        wm.addView(box, p); panel = box
+    }
+
+    private fun closePanel() { panel?.let { wm.removeView(it) }; panel = null }
 
     private fun startRecord() {
         if (dir != null) return
@@ -107,6 +145,7 @@ class RecorderService : AccessibilityService() {
         actions = JSONArray(); lastEnd = SystemClock.uptimeMillis()
         addLayer(); status.text = "● 请操作"
     }
+
 
     private fun togglePause() {
         if (dir == null) return
@@ -140,7 +179,8 @@ class RecorderService : AccessibilityService() {
             true
         }
         wm.addView(v, params(-1, -1)); layer = v
-        showPanel()   // 按钮保持在捕获层之上
+        val keep = status.text
+        showPanel(); status.text = keep   // 标签保持在捕获层之上
     }
 
     private fun relay(x0: Float, y0: Float, x1: Float, y1: Float, ms: Long, down: Long) {
@@ -163,7 +203,7 @@ class RecorderService : AccessibilityService() {
                         actions.put(a.put("sent", ok))
                         File(d, "actions.json").writeText(actions.toString(2))
                         lastEnd = SystemClock.uptimeMillis()
-                        touchable(true); status.text = "● 请操作 (${actions.length()})"
+                        touchable(true); status.text = if (layer == null) "已暂停" else "● 请操作 (${actions.length()})"
                     }
                 }, 800)
             }
@@ -215,7 +255,7 @@ class RecorderService : AccessibilityService() {
 
     /** 倒计时 5 秒后回放；每步先核对画面，不匹配就停 */
     fun replay(d: File) {
-        stopAll()
+        stopAll(); if (panel == null) showPanel()
         val f = File(d, "actions.json"); if (!f.exists()) return
         val list = JSONArray(f.readText()); val id = run
         fun step(i: Int) {

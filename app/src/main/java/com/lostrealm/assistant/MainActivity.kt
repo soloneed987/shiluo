@@ -23,12 +23,14 @@ class MainActivity : Activity() {
         super.onCreate(s)
         exporting = s?.getString("exporting")?.let { File(it) }
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 80, 32, 32) }
-        root.addView(TextView(this).apply { text = "v0.4 验证版。请勿录制登录、密码、验证码页面。" })
+        root.addView(TextView(this).apply { text = "v0.5 验证版。请勿录制登录、密码、验证码页面。" })
         root.addView(button("开启无障碍服务") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
         if (android.os.Build.VERSION.SDK_INT < 30) root.addView(button("授权截图（安卓7~10）") {
             if (RecorderService.instance == null) toast("请先开启无障碍服务")
             else startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 2)
         })
+        root.addView(button("显示悬浮窗") { RecorderService.instance?.showPanel() ?: toast("请先开启无障碍服务") })
+        root.addView(button("关闭无障碍服务") { RecorderService.instance?.disableSelf() ?: toast("服务未开启") })
         root.addView(button("检测 Root") { checkRoot() })
         root.addView(EditText(this).apply {
             hint = "下一段录制的名称"
