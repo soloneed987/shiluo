@@ -1,0 +1,203 @@
+package com.lostrealm.assistant
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.*
+import android.hardware.display.DisplayManager
+import android.os.*
+import android.view.*
+import android.view.accessibility.AccessibilityEvent
+import android.widget.*
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.hypot
+
+class RecorderService : AccessibilityService() {
+    companion object { var instance: RecorderService? = null; var nextName = "" }
+
+    private val h = Handler(Looper.getMainLooper())
+    private val io = Executors.newSingleThreadExecutor()
+    private val wm by lazy { getSystemService(WindowManager::class.java) }
+    private var panel: LinearLayout? = null
+    private var layer: View? = null
+    private lateinit var status: TextView
+    private var dir: File? = null
+    private var actions = JSONArray()
+    private var run = 0          // 急停后旧回调全部作废
+    private var lastShot = 0L
+    private var lastEnd = 0L
+
+    override fun onServiceConnected() { instance = this; showPanel() }
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+    override fun onInterrupt() {}
+    override fun onDestroy() { stopAll(); panel?.let { wm.removeView(it) }; instance = null; super.onDestroy() }
+
+    private fun size() = Point().also {
+        @Suppress("DEPRECATION")
+        getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY).getRealSize(it)
+    }
+
+    private fun params(w: Int, ht: Int) = WindowManager.LayoutParams(
+        w, ht, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+        PixelFormat.TRANSLUCENT
+    ).apply {
+        gravity = Gravity.TOP or Gravity.START
+        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+    }
+
+    private fun showPanel() {
+        panel?.let { wm.removeView(it) }
+        val box = LinearLayout(this)
+        status = TextView(this).apply { text = "待机"; setTextColor(Color.WHITE); setBackgroundColor(0xCC000000.toInt()); setPadding(16, 16, 16, 16) }
+        box.addView(status)
+        fun btn(t: String, f: () -> Unit) = box.addView(Button(this).apply { text = t; setOnClickListener { f() } })
+        btn("录制") { startRecord() }
+        btn("暂停/继续") { togglePause() }
+        btn("急停") { stopAll() }
+        wm.addView(box, params(-2, -2).apply { y = 40 })
+        panel = box
+    }
+
+    private fun startRecord() {
+        if (dir != null) return
+        val name = nextName.ifBlank { "录制" }.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        dir = File(getExternalFilesDir(null), "rec/${name}_${System.currentTimeMillis()}").apply { mkdirs() }
+        actions = JSONArray(); lastEnd = SystemClock.uptimeMillis()
+        addLayer(); status.text = "● 请操作"
+    }
+
+    private fun togglePause() {
+        if (dir == null) return
+        if (layer != null) { removeLayer(); status.text = "已暂停" }
+        else { lastEnd = SystemClock.uptimeMillis(); addLayer(); status.text = "● 请操作" }
+    }
+
+    fun stopAll() {
+        run++; h.removeCallbacksAndMessages(null); removeLayer(); dir = null
+        if (panel != null) status.text = "已停止"
+    }
+
+    private fun removeLayer() { layer?.let { wm.removeView(it) }; layer = null }
+
+    private fun touchable(on: Boolean) {
+        val v = layer ?: return
+        val p = v.layoutParams as WindowManager.LayoutParams
+        val off = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        p.flags = if (on) p.flags and off.inv() else p.flags or off
+        wm.updateViewLayout(v, p)
+    }
+
+    private fun addLayer() {
+        var x0 = 0f; var y0 = 0f; var t0 = 0L
+        val v = View(this)
+        v.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { x0 = e.rawX; y0 = e.rawY; t0 = e.eventTime }
+                MotionEvent.ACTION_UP -> relay(x0, y0, e.rawX, e.rawY, (e.eventTime - t0).coerceIn(30, 59000), t0)
+            }
+            true
+        }
+        wm.addView(v, params(-1, -1)); layer = v
+        showPanel()   // 按钮保持在捕获层之上
+    }
+
+    private fun relay(x0: Float, y0: Float, x1: Float, y1: Float, ms: Long, down: Long) {
+        val d = dir ?: return
+        val s = size(); val id = run; val i = actions.length()
+        touchable(false); status.text = "执行中…"
+        val type = if (hypot(x1 - x0, y1 - y0) > 30) "滑动" else if (ms >= 500) "长按" else "点击"
+        val a = JSONObject().put("time", System.currentTimeMillis()).put("type", type)
+            .put("x0", (x0 / s.x).toDouble()).put("y0", (y0 / s.y).toDouble())
+            .put("x1", (x1 / s.x).toDouble()).put("y1", (y1 / s.y).toDouble())
+            .put("durationMs", ms).put("waitMs", (down - lastEnd).coerceAtLeast(0))
+            .put("width", s.x).put("height", s.y)
+        shot(id) { before ->
+            save(before, File(d, "${i}_before.png"))
+            gesture(x0, y0, x1, y1, ms) { ok ->
+                if (id != run) return@gesture
+                h.postDelayed({
+                    shot(id) { after ->
+                        save(after, File(d, "${i}_after.png"))
+                        actions.put(a.put("sent", ok))
+                        File(d, "actions.json").writeText(actions.toString(2))
+                        lastEnd = SystemClock.uptimeMillis()
+                        touchable(true); status.text = "● 请操作 (${actions.length()})"
+                    }
+                }, 800)
+            }
+        }
+    }
+
+    private fun gesture(x0: Float, y0: Float, x1: Float, y1: Float, ms: Long, done: (Boolean) -> Unit) {
+        val path = Path().apply { moveTo(x0.coerceAtLeast(0f), y0.coerceAtLeast(0f)); lineTo(x1.coerceAtLeast(0f), y1.coerceAtLeast(0f)) }
+        val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, ms)).build()
+        h.postDelayed({
+            val accepted = dispatchGesture(g, object : GestureResultCallback() {
+                override fun onCompleted(d: GestureDescription?) = done(true)
+                override fun onCancelled(d: GestureDescription?) = done(false)
+            }, h)
+            if (!accepted) done(false)
+        }, 100)
+    }
+
+    private fun shot(id: Int, done: (Bitmap) -> Unit) {
+        h.postDelayed({
+            if (id != run) return@postDelayed
+            lastShot = SystemClock.uptimeMillis()
+            takeScreenshot(Display.DEFAULT_DISPLAY, io, object : TakeScreenshotCallback {
+                override fun onSuccess(r: ScreenshotResult) {
+                    val b = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false)
+                    r.hardwareBuffer.close()
+                    h.post { if (id == run) { if (b != null) done(b) else fail("截图为空") } }
+                }
+                override fun onFailure(code: Int) { h.post { if (id == run) fail("截图失败 $code") } }
+            })
+        }, (lastShot + 500 - SystemClock.uptimeMillis()).coerceAtLeast(0))
+    }
+
+    private fun fail(msg: String) { stopAll(); status.text = msg; Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+
+    private fun save(b: Bitmap, f: File) { io.execute { f.outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) } } }
+
+    /** 画面缩小后比较平均色差 0~255 */
+    private fun diff(a: Bitmap, b: Bitmap): Int {
+        val x = Bitmap.createScaledBitmap(a, 32, 32, true); val y = Bitmap.createScaledBitmap(b, 32, 32, true)
+        var sum = 0
+        for (i in 0 until 32) for (j in 0 until 32) {
+            val p = x.getPixel(i, j); val q = y.getPixel(i, j)
+            sum += (abs(Color.red(p) - Color.red(q)) + abs(Color.green(p) - Color.green(q)) + abs(Color.blue(p) - Color.blue(q))) / 3
+        }
+        return sum / 1024
+    }
+
+    /** 倒计时 5 秒后回放；每步先核对画面，不匹配就停 */
+    fun replay(d: File) {
+        stopAll()
+        val f = File(d, "actions.json"); if (!f.exists()) return
+        val list = JSONArray(f.readText()); val id = run
+        fun step(i: Int) {
+            if (id != run) return
+            if (i >= list.length()) { status.text = "回放完成"; return }
+            val a = list.getJSONObject(i); status.text = "回放 ${i + 1}/${list.length()}"
+            h.postDelayed({
+                shot(id) { now ->
+                    val s = size()
+                    val old = BitmapFactory.decodeFile(File(d, "${i}_before.png").path)
+                    if (old == null || s.x != a.getInt("width") || s.y != a.getInt("height") || diff(old, now) > 30) {
+                        fail("第 ${i + 1} 步画面不匹配，已停止")
+                    } else gesture(
+                        (a.getDouble("x0") * s.x).toFloat(), (a.getDouble("y0") * s.y).toFloat(),
+                        (a.getDouble("x1") * s.x).toFloat(), (a.getDouble("y1") * s.y).toFloat(), a.getLong("durationMs")
+                    ) { ok -> if (!ok) fail("手势被取消") else h.postDelayed({ step(i + 1) }, 800) }
+                }
+            }, a.getLong("waitMs").coerceIn(500, 15000))
+        }
+        status.text = "5 秒内切到游戏"
+        h.postDelayed({ step(0) }, 5000)
+    }
+}
