@@ -12,6 +12,10 @@ import android.os.*
 import android.view.*
 import android.view.accessibility.AccessibilityEvent
 import android.widget.*
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -72,7 +76,6 @@ class RecorderService : AccessibilityService() {
     private fun installPresets() {
         assets.list("tasks")?.forEach { name ->
             val d = File(getExternalFilesDir(null), "rec/${name}_0")
-            if (d.exists()) return@forEach
             d.mkdirs()
             assets.list("tasks/$name")?.forEach { f ->
                 assets.open("tasks/$name/$f").use { i -> File(d, f).outputStream().use { i.copyTo(it) } }
@@ -232,10 +235,14 @@ class RecorderService : AccessibilityService() {
                 h.postDelayed({
                     shot(id) { after ->
                         save(after, File(d, "${i}_after.jpg"))
-                        actions.put(a.put("sent", ok))
-                        File(d, "actions.json").writeText(actions.toString(2))
-                        lastEnd = SystemClock.uptimeMillis()
-                        touchable(true); status.text = if (layer == null) "已暂停" else "● 请操作 (${actions.length()})"
+                        ocr(id, before) { lines ->
+                            if (type != "滑动") lines.firstOrNull { it.boundingBox?.contains(x0.toInt(), y0.toInt()) == true }
+                                ?.let { a.put("text", it.text.replace(" ", "")) }
+                            actions.put(a.put("sent", ok))
+                            File(d, "actions.json").writeText(actions.toString(2))
+                            lastEnd = SystemClock.uptimeMillis()
+                            touchable(true); status.text = if (layer == null) "已暂停" else "● 请操作 (${actions.length()})"
+                        }
                     }
                 }, 800)
             }
@@ -274,28 +281,30 @@ class RecorderService : AccessibilityService() {
 
     private fun save(b: Bitmap, f: File) { io.execute { f.outputStream().use { writeJpg(b, it) } } }
 
-    /** 以起点为中心裁一小块（边长约为屏幕短边的 8%） */
-    private fun patch(b: Bitmap, a: JSONObject): Bitmap {
-        val n = (minOf(b.width, b.height) * 0.08f).toInt()
-        val x = (a.getDouble("x0") * b.width - n / 2).toInt().coerceIn(0, b.width - n)
-        val y = (a.getDouble("y0") * b.height - n / 2).toInt().coerceIn(0, b.height - n)
-        return Bitmap.createBitmap(b, x, y, n, n)
+    private val recognizer by lazy { TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()) }
+
+    private fun ocr(id: Int, b: Bitmap, done: (List<Text.Line>) -> Unit) {
+        recognizer.process(InputImage.fromBitmap(b, 0))
+            .addOnSuccessListener { t -> if (id == run) done(t.textBlocks.flatMap { it.lines }) }
+            .addOnFailureListener { if (id == run) fail("文字识别失败") }
     }
 
-    /** 画面缩小后比较平均色差 0~255 */
-    private fun diff(a: Bitmap, b: Bitmap): Int {
-        val x = Bitmap.createScaledBitmap(a, 32, 32, true); val y = Bitmap.createScaledBitmap(b, 32, 32, true)
-        var sum = 0
-        for (i in 0 until 32) for (j in 0 until 32) {
-            val p = x.getPixel(i, j); val q = y.getPixel(i, j)
-            sum += (abs(Color.red(p) - Color.red(q)) + abs(Color.green(p) - Color.green(q)) + abs(Color.blue(p) - Color.blue(q))) / 3
-        }
-        return sum / 1024
+    /** 完全相同的优先，其次取包含该字的最短一行 */
+    private fun find(lines: List<Text.Line>, key: String, minX: Float): Rect? =
+        lines.map { it.text.replace(" ", "") to it.boundingBox }
+            .filter { (t, b) -> b != null && b.centerX() >= minX && t.contains(key) }
+            .minByOrNull { it.first.length }?.second
+
+    /** 没有文字的图标：按屏幕左 / 中 / 右对齐换算横坐标 */
+    private fun mapX(a: JSONObject, key: String, s: Point): Float {
+        val w = a.getDouble("width"); val x = a.getDouble(key) * w; val k = s.y / a.getDouble("height")
+        return (if (x > w * 0.66) s.x - (w - x) * k else if (x < w * 0.33) x * k else s.x / 2 + (x - w / 2) * k).toFloat()
     }
 
     /** 延时后回放；每步核对点击处的画面，不匹配就停 */
     fun replay(d: File, delay: Long = 5000) {
         stopAll(); if (panel == null) showPanel()
+        expanded = false; menu?.visibility = View.GONE   // 避免识别到自己的“关闭”按钮
         val f = File(d, "actions.json"); if (!f.exists()) return
         val list = JSONArray(f.readText()); val id = run
         fun step(i: Int, tries: Int = 0) {
@@ -304,15 +313,23 @@ class RecorderService : AccessibilityService() {
             val a = list.getJSONObject(i); status.text = "回放 ${i + 1}/${list.length()}"
             h.postDelayed({
                 shot(id) { now ->
-                    val s = size()
-                    val old = BitmapFactory.decodeFile((File(d, "${i}_before.jpg").takeIf { it.exists() } ?: File(d, "${i}_before.png")).path)
-                    if (old == null || s.x != a.getInt("width") || s.y != a.getInt("height")) fail("缺少截图或分辨率不同，请重录")
-                    else if (diff(patch(old, a), patch(now, a)) > 30) {
-                        if (tries < 6) step(i, tries + 1) else fail("第 ${i + 1} 步找不到按钮，已停止")
-                    } else gesture(
-                        (a.getDouble("x0") * s.x).toFloat(), (a.getDouble("y0") * s.y).toFloat(),
-                        (a.getDouble("x1") * s.x).toFloat(), (a.getDouble("y1") * s.y).toFloat(), a.getLong("durationMs")
-                    ) { ok -> if (!ok) fail("手势被取消") else h.postDelayed({ step(i + 1) }, 800) }
+                    ocr(id, now) { lines ->
+                        val sc = size(); val minX = (a.optDouble("minX", 0.0) * sc.x).toFloat()
+                        val key = a.optString("text"); val skip = a.optString("skipIf")
+                        val box = if (key.isEmpty()) null else find(lines, key, minX)
+                        fun next(ok: Boolean) { if (!ok) fail("手势被取消") else h.postDelayed({ step(i + 1) }, 800) }
+                        if (sc.x < sc.y) fail("请先进入横屏游戏界面")
+                        else if (skip.isNotEmpty() && find(lines, skip, minX) != null) step(i + 1)
+                        else if (key.isNotEmpty() && box == null) {
+                            if (tries < 6) step(i, tries + 1) else fail("屏幕上没找到「$key」，已停止")
+                        } else if (box != null) {
+                            val x = box.exactCenterX(); val y = box.exactCenterY() + (a.optDouble("dy", 0.0) * sc.y).toFloat()
+                            gesture(x, y, x, y, 120) { next(it) }
+                        } else gesture(
+                            mapX(a, "x0", sc), (a.getDouble("y0") * sc.y).toFloat(),
+                            mapX(a, "x1", sc), (a.getDouble("y1") * sc.y).toFloat(), a.getLong("durationMs")
+                        ) { next(it) }
+                    }
                 }
             }, if (tries > 0) 700L else a.getLong("waitMs").coerceIn(500, 15000))
         }

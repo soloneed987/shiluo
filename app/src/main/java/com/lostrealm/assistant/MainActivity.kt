@@ -23,7 +23,7 @@ class MainActivity : Activity() {
         super.onCreate(s)
         exporting = s?.getString("exporting")?.let { File(it) }
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 80, 32, 32) }
-        root.addView(TextView(this).apply { text = "v0.7 验证版。请勿录制登录、密码、验证码页面。" })
+        root.addView(TextView(this).apply { text = "v0.8 验证版。请勿录制登录、密码、验证码页面。" })
         root.addView(button("开启无障碍服务") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
         if (android.os.Build.VERSION.SDK_INT < 30) root.addView(button("授权截图（安卓7~10）") {
             if (RecorderService.instance == null) toast("请先开启无障碍服务")
@@ -77,8 +77,9 @@ class MainActivity : Activity() {
         fun pct(v: Double) = String.format(Locale.US, "%.1f%%", v * 100)
         return "录制：${d.name}\n" + (0 until a.length()).joinToString("\n") { i ->
             val o = a.getJSONObject(i)
+            val word = o.optString("text").let { if (it.isEmpty()) "" else "「$it」" }
             val end = if (o.getString("type") == "滑动") " → (${pct(o.getDouble("x1"))}, ${pct(o.getDouble("y1"))})" else ""
-            "${i + 1}. 等待${o.getLong("waitMs")}ms，${o.getString("type")} (${pct(o.getDouble("x0"))}, ${pct(o.getDouble("y0"))})$end，" +
+            "${i + 1}. 等待${o.getLong("waitMs")}ms，${o.getString("type")}$word (${pct(o.getDouble("x0"))}, ${pct(o.getDouble("y0"))})$end，" +
                 "持续${o.getLong("durationMs")}ms，屏幕${o.getInt("width")}x${o.getInt("height")}，手势${if (o.getBoolean("sent")) "已发送" else "失败"}"
         }
     }
