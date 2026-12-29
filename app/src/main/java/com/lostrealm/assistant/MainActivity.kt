@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.media.projection.MediaProjectionManager
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.*
@@ -22,8 +23,12 @@ class MainActivity : Activity() {
         super.onCreate(s)
         exporting = s?.getString("exporting")?.let { File(it) }
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 80, 32, 32) }
-        root.addView(TextView(this).apply { text = "v0.1 验证版。请勿录制登录、密码、验证码页面。" })
+        root.addView(TextView(this).apply { text = "v0.2 验证版。请勿录制登录、密码、验证码页面。" })
         root.addView(button("开启无障碍服务") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
+        if (android.os.Build.VERSION.SDK_INT < 29) root.addView(button("授权截图（安卓7~9）") {
+            if (RecorderService.instance == null) toast("请先开启无障碍服务")
+            else startActivityForResult(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent(), 2)
+        })
         root.addView(button("检测 Root") { checkRoot() })
         root.addView(EditText(this).apply {
             hint = "下一段录制的名称"
@@ -89,6 +94,14 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+        if (req == 2) {
+            if (res == RESULT_OK && data != null) {
+                RecorderService.instance?.projection =
+                    getSystemService(MediaProjectionManager::class.java).getMediaProjection(res, data)
+                toast("截图已授权")
+            }
+            return
+        }
         val uri = data?.data ?: return
         val d = exporting ?: return
         if (req != 1 || res != RESULT_OK) return

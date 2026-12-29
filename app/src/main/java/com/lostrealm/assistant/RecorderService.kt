@@ -3,6 +3,10 @@ package com.lostrealm.assistant
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.*
+import android.hardware.display.VirtualDisplay
+import android.media.Image
+import android.media.ImageReader
+import android.media.projection.MediaProjection
 import android.hardware.display.DisplayManager
 import android.os.*
 import android.view.*
@@ -30,10 +34,42 @@ class RecorderService : AccessibilityService() {
     private var lastShot = 0L
     private var lastEnd = 0L
 
+    // 安卓 7~9：用录屏授权截图
+    var projection: MediaProjection? = null
+    private val capH = Handler(Looper.getMainLooper())   // 急停不清除它
+    private var reader: ImageReader? = null
+    private var vd: VirtualDisplay? = null
+    private var frame: Image? = null
+
+    private fun closeCapture() { frame?.close(); frame = null; vd?.release(); vd = null; reader?.close(); reader = null }
+
+    private fun grab(id: Int, done: (Bitmap) -> Unit, tries: Int) {
+        if (id != run) return
+        val mp = projection ?: return fail("请先在助手里授权截图")
+        val s = size()
+        if (reader?.width != s.x || reader?.height != s.y) {
+            closeCapture()
+            val rd = ImageReader.newInstance(s.x, s.y, PixelFormat.RGBA_8888, 3)
+            rd.setOnImageAvailableListener({ x -> x.acquireLatestImage()?.let { frame?.close(); frame = it } }, capH)
+            reader = rd
+            vd = mp.createVirtualDisplay("cap", s.x, s.y, resources.displayMetrics.densityDpi,
+                android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, rd.surface, null, null)
+        }
+        val img = frame
+        if (img == null) {
+            if (tries > 20) fail("截图超时，请重新授权") else h.postDelayed({ grab(id, done, tries + 1) }, 100)
+            return
+        }
+        val p = img.planes[0]
+        val full = Bitmap.createBitmap(p.rowStride / p.pixelStride, img.height, Bitmap.Config.ARGB_8888)
+        p.buffer.rewind(); full.copyPixelsFromBuffer(p.buffer)
+        done(Bitmap.createBitmap(full, 0, 0, img.width, img.height))
+    }
+
     override fun onServiceConnected() { instance = this; showPanel() }
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
     override fun onInterrupt() {}
-    override fun onDestroy() { stopAll(); panel?.let { wm.removeView(it) }; instance = null; super.onDestroy() }
+    override fun onDestroy() { stopAll(); closeCapture(); projection?.stop(); panel?.let { wm.removeView(it) }; instance = null; super.onDestroy() }
 
     private fun size() = Point().also {
         @Suppress("DEPRECATION")
@@ -47,7 +83,8 @@ class RecorderService : AccessibilityService() {
         PixelFormat.TRANSLUCENT
     ).apply {
         gravity = Gravity.TOP or Gravity.START
-        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        if (Build.VERSION.SDK_INT >= 30)
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
     }
 
     private fun showPanel() {
@@ -149,7 +186,8 @@ class RecorderService : AccessibilityService() {
         h.postDelayed({
             if (id != run) return@postDelayed
             lastShot = SystemClock.uptimeMillis()
-            takeScreenshot(Display.DEFAULT_DISPLAY, io, object : TakeScreenshotCallback {
+            if (Build.VERSION.SDK_INT < 30) grab(id, done, 0)
+            else takeScreenshot(Display.DEFAULT_DISPLAY, io, object : TakeScreenshotCallback {
                 override fun onSuccess(r: ScreenshotResult) {
                     val b = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false)
                     r.hardwareBuffer.close()
