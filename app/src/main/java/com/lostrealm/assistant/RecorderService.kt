@@ -66,7 +66,20 @@ class RecorderService : AccessibilityService() {
         done(Bitmap.createBitmap(full, 0, 0, img.width, img.height))
     }
 
-    override fun onServiceConnected() { instance = this; showPanel() }
+    override fun onServiceConnected() { instance = this; installPresets(); showPanel() }
+
+    /** 把内置流程复制到录制目录；时间设为 0，自己重录的同名流程优先 */
+    private fun installPresets() {
+        assets.list("tasks")?.forEach { name ->
+            val d = File(getExternalFilesDir(null), "rec/${name}_0")
+            if (d.exists()) return@forEach
+            d.mkdirs()
+            assets.list("tasks/$name")?.forEach { f ->
+                assets.open("tasks/$name/$f").use { i -> File(d, f).outputStream().use { i.copyTo(it) } }
+            }
+            d.setLastModified(0)
+        }
+    }
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {
         val pkg = e?.packageName?.toString() ?: return
         if (pkg == packageName || pkg == "com.android.systemui") return
@@ -105,7 +118,8 @@ class RecorderService : AccessibilityService() {
 
     fun showPanel() {
         closePanel()
-        val box = LinearLayout(this)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val tasks = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val p = params(-2, -2).apply { x = px; y = py }
         status = TextView(this).apply { text = "助手"; setTextColor(Color.WHITE); setBackgroundColor(0xAA000000.toInt()); setPadding(20, 20, 20, 20) }
         var dx = 0f; var dy = 0f; var moved = false
@@ -128,12 +142,30 @@ class RecorderService : AccessibilityService() {
         box.addView(status)
         val m = LinearLayout(this).apply { visibility = if (expanded) View.VISIBLE else View.GONE }
         fun btn(t: String, f: () -> Unit) { m.addView(Button(this).apply { text = t; setOnClickListener { f() } }) }
-        btn("录制") { expanded = false; m.visibility = View.GONE; startRecord() }
+        btn("执行") { if (tasks.childCount > 0) tasks.removeAllViews() else listTasks(tasks) }
+        btn("录制") { tasks.removeAllViews(); expanded = false; m.visibility = View.GONE; startRecord() }
         btn("暂停/继续") { togglePause() }
         btn("停止") { stopAll() }
         btn("关闭") { stopAll(); closePanel() }
-        box.addView(m); menu = m
+        box.addView(m); box.addView(tasks); menu = m
         wm.addView(box, p); panel = box
+    }
+
+    /** 同名录制只显示最新一条；花钱或消耗物品的要点两次 */
+    private fun listTasks(box: LinearLayout) {
+        if (dir != null) { status.text = "请先停止录制"; return }
+        File(getExternalFilesDir(null), "rec").listFiles()?.filter { File(it, "actions.json").exists() }
+            ?.sortedByDescending { it.lastModified() }?.distinctBy { it.name.substringBeforeLast('_') }?.take(10)?.forEach { d ->
+                val name = d.name.substringBeforeLast('_')
+                var armed = !Regex("回收|买|卖|出售|使用|存|取").containsMatchIn(name)
+                box.addView(Button(this).apply {
+                    text = name
+                    setOnClickListener {
+                        if (!armed) { armed = true; text = "再点一次确认：$name" }
+                        else { box.removeAllViews(); expanded = false; menu?.visibility = View.GONE; replay(d, 1000) }
+                    }
+                })
+            }
     }
 
     private fun closePanel() { panel?.let { wm.removeView(it) }; panel = null }
@@ -242,6 +274,14 @@ class RecorderService : AccessibilityService() {
 
     private fun save(b: Bitmap, f: File) { io.execute { f.outputStream().use { writeJpg(b, it) } } }
 
+    /** 以起点为中心裁一小块（边长约为屏幕短边的 8%） */
+    private fun patch(b: Bitmap, a: JSONObject): Bitmap {
+        val n = (minOf(b.width, b.height) * 0.08f).toInt()
+        val x = (a.getDouble("x0") * b.width - n / 2).toInt().coerceIn(0, b.width - n)
+        val y = (a.getDouble("y0") * b.height - n / 2).toInt().coerceIn(0, b.height - n)
+        return Bitmap.createBitmap(b, x, y, n, n)
+    }
+
     /** 画面缩小后比较平均色差 0~255 */
     private fun diff(a: Bitmap, b: Bitmap): Int {
         val x = Bitmap.createScaledBitmap(a, 32, 32, true); val y = Bitmap.createScaledBitmap(b, 32, 32, true)
@@ -253,12 +293,12 @@ class RecorderService : AccessibilityService() {
         return sum / 1024
     }
 
-    /** 倒计时 5 秒后回放；每步先核对画面，不匹配就停 */
-    fun replay(d: File) {
+    /** 延时后回放；每步核对点击处的画面，不匹配就停 */
+    fun replay(d: File, delay: Long = 5000) {
         stopAll(); if (panel == null) showPanel()
         val f = File(d, "actions.json"); if (!f.exists()) return
         val list = JSONArray(f.readText()); val id = run
-        fun step(i: Int) {
+        fun step(i: Int, tries: Int = 0) {
             if (id != run) return
             if (i >= list.length()) { status.text = "回放完成"; return }
             val a = list.getJSONObject(i); status.text = "回放 ${i + 1}/${list.length()}"
@@ -266,17 +306,18 @@ class RecorderService : AccessibilityService() {
                 shot(id) { now ->
                     val s = size()
                     val old = BitmapFactory.decodeFile((File(d, "${i}_before.jpg").takeIf { it.exists() } ?: File(d, "${i}_before.png")).path)
-                    if (old == null || s.x != a.getInt("width") || s.y != a.getInt("height") || diff(old, now) > 30) {
-                        fail("第 ${i + 1} 步画面不匹配，已停止")
+                    if (old == null || s.x != a.getInt("width") || s.y != a.getInt("height")) fail("缺少截图或分辨率不同，请重录")
+                    else if (diff(patch(old, a), patch(now, a)) > 30) {
+                        if (tries < 6) step(i, tries + 1) else fail("第 ${i + 1} 步找不到按钮，已停止")
                     } else gesture(
                         (a.getDouble("x0") * s.x).toFloat(), (a.getDouble("y0") * s.y).toFloat(),
                         (a.getDouble("x1") * s.x).toFloat(), (a.getDouble("y1") * s.y).toFloat(), a.getLong("durationMs")
                     ) { ok -> if (!ok) fail("手势被取消") else h.postDelayed({ step(i + 1) }, 800) }
                 }
-            }, a.getLong("waitMs").coerceIn(500, 15000))
+            }, if (tries > 0) 700L else a.getLong("waitMs").coerceIn(500, 15000))
         }
-        status.text = "5 秒内切到游戏"
-        h.postDelayed({ step(0) }, 5000)
+        status.text = "准备执行"
+        h.postDelayed({ step(0) }, delay)
     }
 }
 
